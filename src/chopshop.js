@@ -11,7 +11,9 @@ const graphicsLibrary = path.join(baseChopShop, 'graphics');
 const textInputFile   = path.join(baseChopShop, 'Workspace', 'input.txt'); 
 
 // SANITIZED: Removed specific CF Workers URL
-const WORKER_URL = process.env.WORKER_URL || "https://your-worker-url.workers.dev";
+const WORKER_URL = (process.env.WORKER_URL || "https://your-worker-url.workers.dev").replace(/\/+$/, '');
+// The daemon looks for this line to know the editor has already been told about a failure.
+const NOTIFIED_MARKER = "[ChopShop] USER_NOTIFIED";
 let aeFolderVersion = "Adobe After Effects 2026"; 
 
 try {
@@ -35,7 +37,8 @@ async function pushTelemetry(payload) {
         await fetch(WORKER_URL, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(10000)
         });
     } catch (e) {
         console.warn("[Network Error] Telemetry push failed:", e.message);
@@ -48,11 +51,24 @@ async function updateSlack(userId, statusText) {
         await fetch(`${WORKER_URL}/notify`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ userId: userId, text: statusText })
+            body: JSON.stringify({ userId: userId, text: statusText }),
+            signal: AbortSignal.timeout(10000)
         });
     } catch (e) {
         console.warn("[Network Error] Slack notification failed:", e.message);
     }
+}
+
+// Report a failure that happens before the render pipeline starts, so it is
+// never silent: Slack message to the editor + a FAILED row in the sheet.
+async function failEarly(slackUserId, ip, reason, detail) {
+    console.error(`[Error] ${detail}`);
+    await pushTelemetry({ action: 'analytics', username: os.userInfo().username, client: 'ENGINE', ip: ip || '-', count: 0, time: `FAILED: ${detail}`.slice(0, 250) });
+    if (slackUserId) {
+        await updateSlack(slackUserId, `❌ *ChopShop Error:* the render for \`${ip || 'your request'}\` didn't run: ${reason}`);
+        console.log(NOTIFIED_MARKER);
+    }
+    process.exit(1);
 }
 
 function findTemplatesRecursively(dir, fileList = []) {
@@ -78,35 +94,50 @@ function findTemplatesRecursively(dir, fileList = []) {
 }
 
 async function run() {
+    if (process.env.CHOPSHOP_PAYLOAD) {
+        let payload;
+        try {
+            payload = JSON.parse(process.env.CHOPSHOP_PAYLOAD);
+        } catch (e) {
+            await failEarly(null, null, "the render request couldn't be read.", `Failed to parse payload: ${e.message}`);
+        }
+        const slackUserToDM = payload.slackUserId || null;
+        const ip = sanitizeName(payload.ip) || null;
+
+        const autoCategory = String(payload.category || payload.template || "");
+        if (!autoCategory) {
+            await failEarly(slackUserToDM, ip, "the request didn't say which template to use.", "Payload missing category/template definition.");
+        }
+
+        const templates = findTemplatesRecursively(layoutsFolder);
+        if (templates.length === 0) {
+            await failEarly(slackUserToDM, ip,
+                "no After Effects templates were found in ChopShop_Global/render_layouts on your Mac. Check Box Drive is signed in and the folder is set to \"Make Available Offline\", then resubmit.",
+                `No .aep project files found in: ${layoutsFolder}`);
+        }
+
+        const selectedTemplate = templates.find(t => t.name.toLowerCase().includes(autoCategory.toLowerCase()));
+        if (!selectedTemplate) {
+            await failEarly(slackUserToDM, ip,
+                `no template matching \`${sanitizeName(autoCategory)}\` was found in render_layouts on your Mac. Check Box has finished syncing, then resubmit.`,
+                `No template found matching category: ${autoCategory}`);
+        }
+
+        try {
+            await executePipeline(selectedTemplate, payload.ip, payload.textMap, slackUserToDM);
+        } catch (e) {
+            // Failures while preparing the sandbox (e.g. a Box file that can't be downloaded)
+            await failEarly(slackUserToDM, ip,
+                "the template files couldn't be prepared on your Mac (Box may still be syncing). Please try again in a minute.",
+                `Pipeline setup failed: ${e.message}`);
+        }
+        process.exit(process.exitCode || 0);
+    }
+
     const templates = findTemplatesRecursively(layoutsFolder);
     if (templates.length === 0) {
         console.error(`[ChopShop] No .aep project files found in: ${layoutsFolder}`);
         process.exit(1);
-    }
-
-    if (process.env.CHOPSHOP_PAYLOAD) {
-        try {
-            const payload = JSON.parse(process.env.CHOPSHOP_PAYLOAD);
-            
-            const autoCategory = String(payload.category || payload.template || "");
-            if (!autoCategory) {
-                console.error("[Error] Payload missing category/template definition.");
-                process.exit(1);
-            }
-
-            const selectedTemplate = templates.find(t => t.name.toLowerCase().includes(autoCategory.toLowerCase()));
-            if (!selectedTemplate) {
-                console.error(`[Error] No template found matching category: ${autoCategory}`);
-                process.exit(1);
-            }
-
-            const slackUserToDM = payload.slackUserId || null;
-            await executePipeline(selectedTemplate, payload.ip, payload.textMap, slackUserToDM);
-            return;
-        } catch (e) {
-            console.error("[Error] Failed to parse secure memory payload:", e.message);
-            process.exit(1);
-        }
     }
 
     console.log("\n=============================================");
@@ -129,6 +160,7 @@ async function run() {
                 rl.close();
                 const text = textAnswer.trim() ? textAnswer : ipAnswer;
                 await executePipeline(selectedTemplate, ipAnswer, { "DynamicText": text }, null);
+                process.exit(process.exitCode || 0);
             });
         });
     });
@@ -296,7 +328,9 @@ async function executePipeline(templateObj, cliIP = null, customTextMap = null, 
         }
 
         const startTime = Date.now();
+        
         execFileSync(aePath, ['-project', localAepCopy], { stdio: 'inherit' });
+        
         const renderTimeSeconds = ((Date.now() - startTime) / 1000).toFixed(2);
         
         let renderCount = 1;
@@ -304,25 +338,33 @@ async function executePipeline(templateObj, cliIP = null, customTextMap = null, 
 
         await pushTelemetry({ action: 'analytics', username: os.userInfo().username, client: client, ip: ipClean, count: renderCount, time: renderTimeSeconds });
 
-        const successText = `✅ **${ipClean}* render complete!* (${renderTimeSeconds}s)\nThank you for using ChopShop! 🎬`;
+        const successText = `✅ *${ipClean}* render complete! (${renderTimeSeconds}s)\nThank you for using ChopShop! 🎬`;
         
         await updateSlack(slackUserId, successText);
         console.log(`\n[ChopShop] Success! Multi-size assets deployed to /graphics/${client}/${category}/${ipClean}/`);
-        process.exit(0);
+        process.exitCode = 0;
 
     } catch (err) {
         engineFailed = true;
-        await updateSlack(slackUserId, `❌ *ChopShop Error:* Render failed for \`${ipClean}\`. Please check your After Effects formatting or try again.`);
         console.error("\n[ChopShop] Engine failed:", err.message);
-        process.exit(1);
+        await pushTelemetry({ action: 'analytics', username: os.userInfo().username, client: client, ip: ipClean, count: 0, time: `FAILED: ${err.message}`.slice(0, 250) });
+        await updateSlack(slackUserId, `❌ *ChopShop Error:* Render failed for \`${ipClean}\`. Please check your After Effects formatting or try again.`);
+        if (slackUserId) console.log(NOTIFIED_MARKER);
+        process.exitCode = 1;
     } finally {
         if (fs.existsSync(sandboxDir)) {
-            if (engineFailed && fs.existsSync(errorLogPath)) {
-                const localErrorLog = path.join(os.homedir(), '.chopshop_local', `error_${jobId}.log`);
-                fs.copyFileSync(errorLogPath, localErrorLog);
-                console.error(`[ChopShop] Saved crash log to ${localErrorLog}`);
+            try {
+                if (engineFailed && fs.existsSync(errorLogPath)) {
+                    const localErrorDir = path.join(os.homedir(), '.chopshop_local');
+                    fs.mkdirSync(localErrorDir, { recursive: true });
+                    const localErrorLog = path.join(localErrorDir, `error_${jobId}.log`);
+                    fs.copyFileSync(errorLogPath, localErrorLog);
+                    console.error(`[ChopShop] Saved crash log to ${localErrorLog}`);
+                }
+                fs.rmSync(sandboxDir, { recursive: true, force: true });
+            } catch (cleanupErr) {
+                console.warn("[ChopShop] Sandbox cleanup failed:", cleanupErr.message);
             }
-            fs.rmSync(sandboxDir, { recursive: true, force: true });
         }
     }
 }

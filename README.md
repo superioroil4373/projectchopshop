@@ -55,3 +55,61 @@ This installs the files to `~/.chopshop_local/` with restricted permissions (`07
 - **Cryptographic Verification:** The macOS daemon verifies the `X-Engine-Signature` header (HMAC-SHA256) before executing any engine code.
 - **Permissionless User-Space Install:** Runs entirely within `~/.chopshop_local/`, avoiding system directory modifications or `sudo` prompts.
 - **Loop Protection:** Explicit Pub/Sub message acknowledgments and delivery attempt limits prevent failed jobs from triggering infinite retry loops.
+
+---
+
+## 🩺 Self-Healing & Observability
+
+The daemon is built to recover on its own and to never fail silently.
+
+- **Supervisor process:** the daemon runs as a small supervisor plus a worker process. If the worker crashes, the supervisor restarts it with exponential backoff (1s → 60s) and flags crash loops (5 crashes in 10 minutes). `launchd`'s `KeepAlive` covers the supervisor itself. Set `CHOPSHOP_NO_SUPERVISOR=1` to run the worker directly.
+- **Self-healing Pub/Sub stream:** the StreamingPull connection is rebuilt after any stream error or unexpected close, after the Mac wakes from sleep, and periodically while idle. This prevents the classic "process alive, but no longer receiving jobs" failure on laptops.
+- **Job safety:**
+  - Renders are killed after `CHOPSHOP_JOB_TIMEOUT_MIN` (default 20), together with any After Effects processes they started.
+  - A job interrupted by a crash is retried once; if it crashes the daemon again, it is dropped and the user is told.
+  - Jobs older than `CHOPSHOP_MAX_JOB_AGE_MIN` (default 30, `0` = never skip) when they arrive are skipped with a message, rather than rendering hours late.
+- **Every failure is reported:** each problem is sent to the requesting user in Slack (via the Worker's `/notify` route) and logged to the Google Sheet (via the Worker's telemetry route, as rows with `client = DAEMON` or `ENGINE`).
+
+| Event | Slack | Meaning |
+|---|---|---|
+| `DAEMON_STARTED` | – | Daemon (re)started |
+| `DAEMON_CRASHED` / `DAEMON_CRASH_LOOP` | ✔ | Worker crashed and was restarted / keeps crashing |
+| `DAEMON_UNCLEAN_RESTART` | ✔ | Previous run was killed without shutting down |
+| `STREAM_ERROR` | – | Pub/Sub connection error, reconnecting |
+| `STREAM_DOWN` / `STREAM_RECOVERED` | ✔ | Disconnected for 5+ minutes / reconnected |
+| `KEY_FILE_MISSING`, `MACHINE_NOT_AUTHORIZED`, `PROVISION_FAILED` | some | Setup problems |
+| `BOX_NOT_AVAILABLE` | ✔ | Template folder or `render_layouts` not on disk |
+| `ENGINE_FETCH_NETWORK`, `ENGINE_FETCH_FAILED`, `SIGNING_SECRET_FAILED`, `ENGINE_SIGNATURE_INVALID` | ✔ | Engine could not be downloaded or verified |
+| `ENGINE_TIMEOUT`, `ENGINE_FAILED` | ✔ | Render hung / engine exited with an error |
+| `JOB_EXPIRED`, `JOB_ABANDONED`, `JOB_INVALID`, `JOB_PARSE_ERROR` | ✔ | Job not run (see detail) |
+
+Alerts that are not tied to one request (crashes, outages) are sent as a DM to the last user who rendered on that Mac.
+
+### Local files (`~/.chopshop_local/`)
+
+- `daemon.log`: full daemon log, including engine and `aerender` output (rotates at 5 MB)
+- `daemon_state.json`: last user, the job in flight, crash bookkeeping
+- `error_*.log`: After Effects script errors
+
+### Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GCP_PROJECT_ID` | – | GCP project hosting Pub/Sub and Secret Manager |
+| `WORKER_URL` | – | Cloudflare Worker base URL |
+| `CHOPSHOP_ROOT` | `~/Documents/ChopShop_Templates` | Shared templates folder |
+| `PUBSUB_SUBSCRIPTION` | `chopshop-daemon-<machine hash prefix>` | Subscription to listen on |
+| `CHOPSHOP_JOB_TIMEOUT_MIN` | `20` | Render timeout |
+| `CHOPSHOP_MAX_JOB_AGE_MIN` | `30` | Skip jobs older than this (`0` = never) |
+| `CHOPSHOP_STREAM_REFRESH_MIN` | `60` | Idle stream refresh interval |
+| `CHOPSHOP_NO_SUPERVISOR` | unset | `1` disables the built-in supervisor |
+
+### Troubleshooting a Mac
+
+```bash
+launchctl list | grep -i chopshop          # is the service loaded? (PID, last exit code)
+tail -n 100 ~/.chopshop_local/daemon.log   # what the daemon has been doing
+launchctl kickstart -k gui/$(id -u)/com.chopshop.daemon   # restart it
+```
+
+On start the daemon logs `Listening on chopshop-daemon-xxxxxxxxxxxx`. That suffix is the first 12 characters of the machine hash shown by `install.sh`.
